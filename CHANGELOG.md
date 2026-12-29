@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.35.1] - 2026-12-29
+
+### Fixed
+- Open files are now checked again when `cobolLens.copyFolders`, `copyExtensions`, `ignoredCopybooks`, `sourceFormat` or `language` change. Previously a copybook could still be reported as not found, even though hover and Go to Definition already resolved it, until the program was edited.
+- A copybook reported as not found and created afterwards is now recognized when you switch back to the program, without editing it.
+- `unsubscripted-occurs` no longer reports the keys of a table `SORT` written on more than one line: they do not take a subscript.
+- Level 77 and 78 items are no longer taken for fields of the group that precedes them. `unsubscripted-occurs` no longer reports a level 77 item declared after a table. `unused-variable` now reports level 77 items that are never used, and groups that are never used but are followed by a level 77 item in use: they were missed before, so older programs may show a few more warnings.
+- `pic-missing` no longer reports a group whose level 88 condition names come before its fields.
+
 ## [1.35.0] - 2026-12-29
 
 ### Added

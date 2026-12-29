@@ -5534,6 +5534,85 @@ function runNumericGuardTests() {
   console.log('OK - test regressione move-alphanumeric-to-numeric (controllo NUMERIC, gravita\' delle variabili) superati');
 }
 
+// SORT di tabella, livello 77 dopo una tabella, 88 prima dei sottocampi.
+function runBlock6Tests() {
+  const { runLinter } = require('../src/cobol-linter');
+  const lint = (data, proc) => runLinter(['       IDENTIFICATION DIVISION.', '       PROGRAM-ID. PGM-B6.', '       DATA DIVISION.',
+    '       WORKING-STORAGE SECTION.', ...data, '       PROCEDURE DIVISION.', '       MAIN.', ...proc, '           STOP RUN.', ''].join('\n'), workDir)
+    .map(d => d.code + ':' + ((/'([^']+)'/.exec(d.message) || [])[1] || '').toUpperCase());
+  const table = ['       01 TAB.', '          03 RIGA OCCURS 7.', '             05 COD                  PIC 9(3).',
+    '             05 IMP                  PIC 9(5).', '       77 IDX                        PIC 9(3).'];
+  const occurs = proc => lint(table, proc).filter(x => x.startsWith('unsubscripted-occurs')).join();
+
+  const sort = ['           SORT RIGA', '               DESCENDING', '                 COD', '               ASCENDING KEY', '                 IMP'];
+  assert(occurs([...sort, '           MOVE 1 TO IDX.']) === '', 'SORT di tabella su piu\' righe: le chiavi non vogliono l\'indice, ne\' lo vuole un 77');
+  assert(occurs([...sort.slice(0, 4), '                 IMP.', '           DISPLAY COD.']) === 'unsubscripted-occurs:COD', 'dopo il punto della SORT la regola torna attiva');
+  assert(occurs(['           IF IDX = 1', ...sort, '           END-IF', '           MOVE 1 TO IMP.']) === 'unsubscripted-occurs:IMP', 'la SORT finisce a END-IF');
+  assert(occurs([...sort, '           MOVE 1 TO COD.']) === 'unsubscripted-occurs:COD', 'la SORT finisce al verbo successivo');
+
+  assert(lint(['       01 GRP.', '          05 SUB1                    PIC X.', '       77 MORTA                      PIC 9.'], ['           DISPLAY GRP.'])
+    .includes('unused-variable:MORTA'), 'un 77 non fa parte del gruppo che lo precede: se non e\' usato va segnalato');
+
+  const pic = lint(['       01 GRP.', '          05 SUB1.', '             88 SUB1-A               VALUE \'A\'.', '             10 SUB1-VAL             PIC X.',
+    '          05 SENZA-PIC.', '             88 SENZA-A              VALUE \'A\'.', '          05 ALTRO                   PIC X.',
+    '       01 ULTIMO.', '       77 NUM                        PIC 9.'], []).filter(x => x.startsWith('pic-missing')).join();
+  assert(pic === 'pic-missing:SENZA-PIC,pic-missing:ULTIMO', 'pic-missing con gli 88 prima dei sottocampi: ' + pic);
+  console.log('OK - test regressione blocco 6 (SORT di tabella, 77 dopo OCCURS, 88 prima dei sottocampi) superati');
+}
+
+// Estensione attivata con un vscode finto: la copy mancante sparisce senza modificare il programma.
+function runRelintTests() {
+  const real = require.cache.vscode.exports;
+  const handlers = {};
+  const stub = () => new Proxy(function () {}, {
+    get: (t, k) => k === 'prototype' ? t.prototype : k === Symbol.toPrimitive ? () => '' : k === Symbol.iterator ? undefined : k === 'then' ? undefined : stub(),
+    apply: () => stub(), construct: () => stub()
+  });
+  const withStub = (own) => new Proxy(own, { get: (t, k) => {
+    if (k in t) return t[k];
+    if (/^onDid/.test(String(k))) return fn => { (handlers[k] = handlers[k] || []).push(fn); return { dispose() {} }; };
+    return stub();
+  } });
+  const folder = path.join(workDir, 'relint');
+  ensureDir(path.join(folder, 'altrove'));
+  ensureDir(path.join(folder, 'qui'));
+  fs.writeFileSync(path.join(folder, 'altrove', 'CPB6A'), '       01 WS-A                       PIC X.\n');
+  fs.rmSync(path.join(folder, 'qui', 'CPB6B'), { force: true });
+  const file = path.join(folder, 'PGM-R.CBL');
+  const text = ['       IDENTIFICATION DIVISION.', '       PROGRAM-ID. PGM-R.', '       DATA DIVISION.', '       WORKING-STORAGE SECTION.',
+    '       COPY CPB6A.', '       COPY CPB6B.', '       PROCEDURE DIVISION.', '       MAIN.', '           STOP RUN.', ''].join('\n');
+  const uri = { fsPath: file, scheme: 'file', toString: () => 'file:///' + file };
+  const doc = { fileName: file, uri, languageId: 'cobol', version: 1, lineCount: 10, getText: () => text, lineAt: () => ({ text: '' }) };
+  const store = new Map();
+  const saved = mockConfig['cobolLens'].copyFolders;
+  const missing = () => (store.get(uri.toString()) || []).filter(d => d.code === 'mismatched-copy').length;
+  require.cache.vscode.exports = withStub({
+    ...real,
+    workspace: withStub({ getConfiguration: s => ({ ...real.workspace.getConfiguration(s), inspect: () => undefined, update: () => Promise.resolve() }), textDocuments: [doc],
+      workspaceFolders: [{ uri: { fsPath: folder } }], getWorkspaceFolder: () => ({ uri: { fsPath: folder } }) }),
+    window: withStub({ activeTextEditor: undefined, visibleTextEditors: [] }),
+    languages: withStub({ createDiagnosticCollection: () => ({ set: (u, d) => store.set(u.toString(), d), get: u => store.get(u.toString()),
+      delete: u => store.delete(u.toString()), dispose() {} }) })
+  });
+  for (const m of ['extension', 'symbol-index', 'cobol-copytree']) delete require.cache[require.resolve('../src/' + m)];
+  try {
+    mockConfig['cobolLens'].copyFolders = ['qui'];
+    require('../src/extension').activate({ subscriptions: [], extension: { packageJSON: { version: '0.0.0' } }, extensionPath: '', globalState: { get: () => undefined, update() {} } });
+    assert(missing() === 2, 'attivazione: attese 2 copy mancanti, trovate ' + missing());
+    mockConfig['cobolLens'].copyFolders = ['qui', 'altrove'];
+    handlers.onDidChangeConfiguration.forEach(h => h({ affectsConfiguration: k => k === 'cobolLens' || k === 'cobolLens.copyFolders' }));
+    assert(missing() === 1, 'copyFolders cambiato: il programma aperto va ricontrollato');
+    fs.writeFileSync(path.join(folder, 'qui', 'CPB6B'), '       01 WS-B                       PIC X.\n');
+    handlers.onDidChangeActiveTextEditor.forEach(h => { try { h({ document: doc, selection: { active: { line: 0, character: 0 } }, setDecorations() {} }); } catch (e) { if (!/decor|line|stub/i.test(e.stack)) throw e; } });
+    assert(missing() === 0, 'copy creata nel frattempo: tornando sul programma la segnalazione sparisce');
+  } finally {
+    mockConfig['cobolLens'].copyFolders = saved;
+    require.cache.vscode.exports = real;
+    for (const m of ['extension', 'symbol-index', 'cobol-copytree']) delete require.cache[require.resolve('../src/' + m)];
+  }
+  console.log('OK - test regressione ricontrollo dei file aperti (copyFolders, copy creata dopo) superati');
+}
+
 function loadPackageRuleDefaults() {
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
   const prefix = 'cobolLens.linter.rules.';
@@ -5664,6 +5743,8 @@ try {
   runDecimalPeriodTests();
   runBlock5Tests();
   runNumericGuardTests();
+  runBlock6Tests();
+  runRelintTests();
   runRealDefaultsTests();
 } catch (err) {
   console.error('KO - test regressione falliti');

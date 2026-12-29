@@ -1709,13 +1709,10 @@ function checkPicMissing(lines) {
         // Se seguito da COPY, e' un gruppo la cui struttura e' nella copybook
         if (linesFollowedByCopy.has(item.line)) continue;
 
-        // Verifica se e' un gruppo
-        let isGroup = false;
-        if (idx + 1 < dataItems.length) {
-            const nextLevel = dataItems[idx + 1].level;
-            if (nextLevel !== 88 && nextLevel > item.level) isGroup = true;
-        }
-        if (isGroup) continue;
+        // Verifica se e' un gruppo. Gli 88 del gruppo possono precedere i sottocampi.
+        let next = idx + 1;
+        while (next < dataItems.length && dataItems[next].level === 88) next++;
+        if (next < dataItems.length && dataItems[next].level > item.level && dataItems[next].level < 50) continue;
         if (item.hasRedefines && idx + 1 < dataItems.length && dataItems[idx + 1].level > item.level) continue;
 
         diags.push(makeDiag(item.line, cfg.severity, 'pic-missing',
@@ -3001,8 +2998,8 @@ function collectOccursNames(lines, isCopy) {
         const level = levelMatch.level;
         const name = levelMatch.name.replace(/\.$/, '');
 
-        // Chiude i gruppi che non contengono piu' l'item corrente
-        while (groupStack.length && groupStack[groupStack.length - 1].level >= level) {
+        // Chiude i gruppi che non contengono piu' l'item corrente (77 e 78 sono indipendenti)
+        while (groupStack.length && (level === 77 || level === 78 || groupStack[groupStack.length - 1].level >= level)) {
             groupStack.pop();
         }
         const underOccurs = groupStack.some(g => g.isOccurs);
@@ -3072,6 +3069,7 @@ function checkUnsubscriptedOccurs(lines, workspaceRoot) {
     const { namePhraseLines } = collectJsonXmlRegions(lines);
     const ctx = new AnalysisContext();
     const reported = new Set();
+    let inSort = false; // le chiavi di una SORT di tabella si scrivono senza indice, anche su piu' righe
     for (let i = 0; i < lines.length; i++) {
         const raw = lines[i];
         if (isSkippable(raw)) continue;
@@ -3085,7 +3083,12 @@ function checkUnsubscriptedOccurs(lines, workspaceRoot) {
         const upper = maskLiterals(code).trim().toUpperCase();
         const colOffset = (currentSourceFormat === 'free' ? 0 : 7) + (code.length - code.trimStart().length);
         if (startsInAreaA(lines, i, code) && /^[A-Z0-9][\w-]*\.\s*$/.test(upper)) continue;
-        if (/^\s*(SEARCH|SORT|INITIALIZE)\b/.test(upper)) continue;
+        if (/^SORT(?![\w-])/.test(upper)) inSort = true;
+        else if (PV_BODY_VERB.test(upper) || /^(ELSE|WHEN|END-[A-Z]+)(?![\w-])/.test(upper)) inSort = false;
+        const isSortLine = inSort;
+        if (/\.$/.test(upper)) inSort = false;
+        if (isSortLine) continue;
+        if (/^\s*(SEARCH|INITIALIZE)\b/.test(upper)) continue;
         for (const varName of occursVars) {
             if (reported.has(varName)) continue;
             let searchFrom = 0;
@@ -3592,8 +3595,8 @@ function checkUnusedVariable(lines, workspaceRoot, usage) {
         if (name === 'FILLER') continue;
         wsVars.set(name, { line: i, level });
 
-        // Chiude i gruppi che non contengono piu' l'item corrente
-        while (groupStack.length && groupStack[groupStack.length - 1].level >= level) {
+        // Chiude i gruppi che non contengono piu' l'item corrente (77 e 78 sono indipendenti)
+        while (groupStack.length && (level === 77 || level === 78 || groupStack[groupStack.length - 1].level >= level)) {
             groupStack.pop();
         }
         itemAncestors.set(name, groupStack.map(g => g.name));

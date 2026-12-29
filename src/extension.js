@@ -2913,7 +2913,11 @@ function activate(context) {
     // F12 su una copy gia' aperta in un tab: non scatta l'apertura, solo il cambio editor
     context.subscriptions.push(
         vscode.window.onDidChangeActiveTextEditor(editor => {
-            if (editor && consumePendingCopyParent(editor.document)) updateDiagnostics(editor.document);
+            if (!editor) return;
+            // Una copy segnalata come mancante puo' essere stata creata nel frattempo
+            const missingCopy = (diagnosticCollection.get(editor.document.uri) || []).some(d => d.code === 'mismatched-copy');
+            if (missingCopy) symbolIndex.invalidate(editor.document.uri.toString());
+            if (consumePendingCopyParent(editor.document) || missingCopy) updateDiagnostics(editor.document);
         })
     );
 
@@ -2947,11 +2951,17 @@ function activate(context) {
                 });
                 inlayHintsProvider.refresh();
             }
-            if (e.affectsConfiguration('cobolLens.linter')) {
+            // Anche dove cercare le copy e come leggere i sorgenti cambia il risultato del linter
+            if (['linter', 'copyFolders', 'copyExtensions', 'ignoredCopybooks', 'sourceFormat', 'language']
+                .some(k => e.affectsConfiguration('cobolLens.' + k))) {
+                symbolIndex.clear();
                 // Riesegui il linter su tutti i file aperti
                 vscode.workspace.textDocuments.forEach(doc => {
                     if (isCobolDocument(doc)) updateDiagnostics(doc);
                 });
+            }
+            if (e.affectsConfiguration('cobolLens.copyFolders') || e.affectsConfiguration('cobolLens.copyExtensions')) {
+                copyTreeProvider.refresh();
             }
             if (e.affectsConfiguration('cobolLens.ifBlockHighlight')) {
                 const editor = vscode.window.activeTextEditor;
