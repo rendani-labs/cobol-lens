@@ -1,5 +1,5 @@
 {
-  "cobolLens.copyFolders.description": "Folders to search for copybooks (relative to the workspace root)",
+  "cobolLens.copyFolders.description": "Folders to search for copybooks, in order: relative to the workspace root, absolute, or relative to the open file with ${fileDirname} (e.g. ${fileDirname}/../Copy)",
   "cobolLens.copyExtensions.description": "Extensions to try when resolving copybooks (empty string = no extension)",
   "cobolLens.programFolders.description": "Folders (relative to the workspace root) searched to resolve programs called via CALL (empty string = workspace root)",
   "cobolLens.programExtensions.description": "Extensions to try when resolving called programs (empty string = no extension)",
@@ -171,8 +171,9 @@
   "cobolLens.linter.rules.compute-multiline-asterisk.severity.description": "Severity for the compute-multiline-asterisk rule",
   "cobolLens.linter.rules.alphanumeric-in-compute.enabled.description": "Alphanumeric variable used in a math statement (COMPUTE/ADD/SUBTRACT/MULTIPLY/DIVIDE)",
   "cobolLens.linter.rules.alphanumeric-in-compute.severity.description": "Severity for the alphanumeric-in-compute rule",
-  "cobolLens.linter.rules.move-alphanumeric-to-numeric.enabled.description": "Alphanumeric value (literal, figurative constant or alphanumeric variable) moved into a numeric variable; FUNCTION NUMVAL is excluded",
-  "cobolLens.linter.rules.move-alphanumeric-to-numeric.severity.description": "Severity for the move-alphanumeric-to-numeric rule",
+  "cobolLens.linter.rules.move-alphanumeric-to-numeric.enabled.description": "Alphanumeric value (literal, figurative constant or alphanumeric variable) moved into a numeric variable; FUNCTION NUMVAL and variables already tested with NUMERIC are excluded",
+  "cobolLens.linter.rules.move-alphanumeric-to-numeric.severity.description": "Severity for the move-alphanumeric-to-numeric rule when the source is a literal or a figurative constant (e.g. SPACES)",
+  "cobolLens.linter.rules.move-alphanumeric-to-numeric.variableSeverity.description": "Severity for the move-alphanumeric-to-numeric rule when the source is a variable (valid COBOL, but risky if the content is not numeric)",
   "cobolLens.linter.rules.duplicate-paragraph.enabled.description": "Two paragraphs with the same name in the same section (makes PERFORM ambiguous)",
   "cobolLens.linter.rules.duplicate-paragraph.severity.description": "Severity for the duplicate-paragraph rule",
   "cobolLens.linter.rules.alter-statement.enabled.description": "Use of the ALTER statement (changes a GO TO target at runtime, hard to maintain)",

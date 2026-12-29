@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.35.0] - 2026-12-29
+
+### Added
+- `cobolLens.copyFolders` and `cobolLens.programFolders` now accept absolute paths and the `${fileDirname}` variable (the folder of the program being analyzed), besides paths relative to the workspace root. Folders are searched in order, so `["${fileDirname}/../Copy", "C:/sources/copy"]` prefers the copybook next to the program and falls back to the shared one. It applies to the linter, Go to Definition, hover, links, completion, Copybook Dependencies, record layout and expanded view. Nested copybooks are resolved starting from the program.
+
+### Changed
+- `move-alphanumeric-to-numeric` is now a warning by default when the source is a variable: it is valid COBOL, risky only if the content is not numeric. Literals and figurative constants (`MOVE SPACES TO WS-NUM`) are still errors. The new setting `cobolLens.linter.rules.move-alphanumeric-to-numeric.variableSeverity` controls variables; `.severity` now applies to literals and figurative constants only.
+- `move-alphanumeric-to-numeric` no longer reports a variable already tested with `NUMERIC`: inside `IF X NUMERIC` (also combined with `AND`), in the `ELSE` of `IF X NOT NUMERIC`, or after an `IF X NOT NUMERIC` that leaves with `GO TO`, `GOBACK`, `EXIT PERFORM`, `EXIT PARAGRAPH`, ... It is still reported when the test is on a different operand (another subscript, `X(1:4)`), when it is weakened by an `OR`, when the field may have changed in between, or when the test is in another paragraph.
+- `string-delimited` is now a warning by default (it was an error): some compilers, including Micro Focus, accept `STRING` without `DELIMITED BY`.
+
+### Fixed
+- `undefined-variable` no longer reports `YYYYMMDD` in `ACCEPT ... FROM DATE YYYYMMDD` and `YYYYDDD` in `ACCEPT ... FROM DAY YYYYDDD`.
+- `undefined-variable` no longer reports the keywords `EXAMINE`, `POSITIONING`, `END-ACCEPT`, `PREVIOUS` and `DATASET` (in `EXEC CICS`), nor the CICS constants (`DFHENTER`, `DFHBMASB`, ...) when the program includes `DFHAID` or `DFHBMSCA` and the copybook is not in the configured folders. Without the `COPY` they are still reported.
+- `EJECT` is now recognized as a compiler directive like `SKIP1`: no more false `undefined-variable` and `missing-level` reports. `EJECT` and `SKIP1/2/3` lines are ignored by all rules, so they no longer hide a data item without level number on the next line, nor an unreachable paragraph after a `GO TO`.
+- `empty-paragraph` no longer reports a paragraph that contains only a one-word statement such as `GOBACK.`, which was taken for a paragraph name.
+- `COPY ... REPLACING ==(TAG)== BY ==...==`: names with a placeholder in parentheses are now resolved, both by the linter and by navigation. Previously only `:TAG:` was supported.
+- Paragraphs and sections starting in columns 9-11 are now recognized: Area A goes from column 8 to 11, but the linter only accepted column 8 and reported them as undefined.
+
 ## [1.34.0] - 2026-11-12
 
 ### Added

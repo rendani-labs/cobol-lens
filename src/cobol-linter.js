@@ -14,7 +14,7 @@
 const vscode = require('vscode');
 const path = require('path');
 const fs = require('fs');
-const { isComment, resolveCopybookPath, COPY_REGEX, COBOL_RESERVED, parseReplacingClause, replaceCopyName } = require('./cobol-parser');
+const { isComment, resolveCopybookPath, resolveSearchFolders, withCopySource, COPY_REGEX, COBOL_RESERVED, parseReplacingClause, replaceCopyName } = require('./cobol-parser');
 const { detectUsage, elementarySize, hasImplicitSize, hasSignSeparate, inheritGroupUsage, isElementaryEntry } = require('./cobol-layout');
 const { msg, getLang, setLang } = require('./messages');
 
@@ -172,7 +172,55 @@ function computeSkippable(line) {
         const codePart = line.substring(7).trim();
         if (codePart.startsWith('*>')) return true;
     }
-    return false;
+    return isPrintDirective(line);
+}
+
+/**
+ * Riga con la sola direttiva di stampa EJECT / SKIP1-3: non fa parte di alcuna frase.
+ * @param {string} line
+ * @returns {boolean}
+ */
+function isPrintDirective(line) {
+    const area = currentSourceFormat === 'fixed' ? line.substring(7, 72) : line.substring(7);
+    return /^\s*(?:EJECT|SKIP[123])\s*\.?\s*$/i.test(area);
+}
+
+/** @type {WeakMap<string[], {format: string, set: Set<number>}>} */
+const indentedHeaderCache = new WeakMap();
+
+/**
+ * Righe con un header di paragrafo/SECTION rientrato di 1-3 colonne: l'area A
+ * va da colonna 8 a 11. Vale solo se la frase precedente e' chiusa da un punto,
+ * altrimenti il nome puo' essere l'operando di un'istruzione aperta.
+ * @param {string[]} lines
+ * @returns {Set<number>}
+ */
+function indentedHeaderLines(lines) {
+    const cached = indentedHeaderCache.get(lines);
+    if (cached && cached.format === currentSourceFormat) return cached.set;
+    const set = new Set();
+    let closed = true;
+    for (let i = 0; currentSourceFormat !== 'free' && i < lines.length; i++) {
+        if (isSkippable(lines[i])) continue;
+        const code = stripLiterals(getCodeContent(lines[i]).toUpperCase());
+        if (!code.trim()) continue;
+        const m = closed && code.match(/^\s{1,3}([A-Z0-9][\w-]*)(?:\.(?=\s|$)|\s+SECTION\b)/);
+        if (m && /[A-Z]/.test(m[1]) && !COBOL_RESERVED_EXTENDED.has(m[1])) set.add(i);
+        closed = code.trimEnd().endsWith('.');
+    }
+    indentedHeaderCache.set(lines, { format: currentSourceFormat, set });
+    return set;
+}
+
+/**
+ * La riga puo' essere un header di paragrafo/SECTION (inizia in area A)?
+ * @param {string[]} lines
+ * @param {number} i
+ * @param {string} code - getCodeContent(lines[i])
+ * @returns {boolean}
+ */
+function startsInAreaA(lines, i, code) {
+    return !/^\s/.test(code) || indentedHeaderLines(lines).has(i);
 }
 
 /**
@@ -465,6 +513,7 @@ function makeDiag(lineNum, severity, ruleId, message, colStart, colEnd, symbolNa
  * @typedef {Object} RuleConfig
  * @property {boolean} enabled
  * @property {string} severity
+ * @property {string} variableSeverity - solo move-alphanumeric-to-numeric: sorgente variabile
  * @property {number} [maxColumn]
  * @property {number} [expectedColumn]
  */
@@ -481,7 +530,8 @@ function getRuleConfig(ruleId) {
 
     return {
         enabled: enabled !== false,
-        severity: severity || RULE_DEFAULT_SEVERITIES[ruleId] || 'warning'
+        severity: severity || RULE_DEFAULT_SEVERITIES[ruleId] || 'warning',
+        variableSeverity: config.get(`${ruleId}.variableSeverity`, undefined) || 'warning'
     };
 }
 
@@ -525,7 +575,7 @@ const RULE_DEFAULT_SEVERITIES = {
     'program-id-filename': 'error',
     'perform-range-exit': 'error',
     'perform-thru-mismatch': 'warning',
-    'string-delimited': 'error'
+    'string-delimited': 'warning'
 };
 
 // ---------------------------------------------------------------------------
@@ -537,7 +587,7 @@ function checkCol72(lines) {
     const diags = [];
     for (let i = 0; i < lines.length; i++) {
         const raw = lines[i];
-        if (isSkippable(raw)) continue;
+        if (isSkippable(raw) && !isPrintDirective(raw)) continue;
         if (raw.length <= 72) continue;
 
         // Standard interno: in formato fixed NON e' ammesso alcun contenuto
@@ -1323,9 +1373,9 @@ function checkParagraphNaming(lines) {
 // numeri (es. un elenco di VALUES di un 88 continuato su piu' righe, tipo
 // "5 15 19 35 39 55") NON e' una nuova voce anche se "assomiglia" a
 // "livello nome" (entrambi i token sono numerici).
-// Nelle copybook il nome puo' contenere un tag da REPLACING (":TAG:-CAMPO").
+// Nelle copybook il nome puo' contenere un tag da REPLACING (":TAG:-CAMPO", "(TAG)-CAMPO").
 function isDataItemStart(code) {
-    const m = code.match(/^\s*(\d{1,2})\s+([A-Z0-9:][\w:-]*)/);
+    const m = code.match(/^\s*(\d{1,2})\s+((?:[A-Z0-9:]|\([A-Z0-9-]+\))(?:[\w:-]|\([A-Z0-9-]+\))*)/);
     if (!m) return null;
     if (!/[A-Z]/.test(m[2])) return null;
     return { level: parseInt(m[1], 10), name: m[2] };
@@ -1692,8 +1742,7 @@ function checkMismatchedCopy(lines, workspaceRoot) {
 
     // Costruisci set di copybook esistenti
     const existingCopies = new Set();
-    for (const folder of folders) {
-        const folderPath = path.join(workspaceRoot, folder);
+    for (const folderPath of resolveSearchFolders(folders, workspaceRoot)) {
         if (fs.existsSync(folderPath)) {
             try {
                 for (const f of fs.readdirSync(folderPath)) {
@@ -1784,7 +1833,7 @@ function checkPerformThruOrder(lines) {
         if (!code.trim()) continue;
         ctx.update(raw, code);
         if (!ctx.inProcedure) continue;
-        if (code && !/^\s/.test(code)) {
+        if (startsInAreaA(lines, i, code)) {
             const upper = code.trim().toUpperCase().replace(/<[^>]*>/g, 'PLACEHOLDER');
             const paraMatch = upper.match(/^([A-Z0-9][\w-]*)\.(?=\s|$)/);
             if (paraMatch && !COBOL_RESERVED_EXTENDED.has(paraMatch[1])) paraPositions[paraMatch[1]] = i;
@@ -1832,7 +1881,7 @@ function checkEmptyParagraph(lines) {
             thruTargets.add(tm[1]);
         }
         // Un paragrafo deve iniziare in Area A (primo carattere non-spazio del code)
-        if (code && !/^\s/.test(code)) {
+        if (startsInAreaA(lines, i, code)) {
             const paraMatch = upper.match(/^([A-Z0-9][\w-]*)\.\s*$/);
             if (paraMatch) paragraphs.push({ name: paraMatch[1], startLine: i });
         }
@@ -1855,13 +1904,12 @@ function checkEmptyParagraph(lines) {
         const endLine = idx + 1 < paragraphs.length ? paragraphs[idx + 1].startLine : lines.length;
 
         let hasCode = false;
-        for (let j = startLine; j < endLine; j++) {
+        for (let j = startLine + 1; j < endLine; j++) {
             const raw = lines[j];
             if (isSkippable(raw)) continue;
             const code = getCodeContent(raw).trim().toUpperCase();
             if (!code) continue;
             if (code === 'EXIT.' || code === 'CONTINUE.') continue;
-            if (/^[A-Z0-9][\w-]*\.\s*$/.test(code)) continue;
             hasCode = true;
             break;
         }
@@ -1894,7 +1942,7 @@ function checkConsecutivePerformSpacing(lines) {
         if (!ctx.inProcedure) continue;
 
         const upper = code.trim().toUpperCase();
-        if (code && !/^\s/.test(code) && /^[A-Z0-9][\w-]*\.\s*$/.test(upper)) {
+        if (startsInAreaA(lines, i, code) && /^[A-Z0-9][\w-]*\.\s*$/.test(upper)) {
             lastPerformEnd = null;
             continue;
         }
@@ -2275,18 +2323,18 @@ const COBOL_RESERVED_EXTENDED = new Set([
     'COMPUTE', 'CONFIGURATION', 'CONTAINS', 'CONTENT', 'CONTINUE',
     'CONTROL', 'CONVERTING', 'COPY', 'CORR', 'CORRESPONDING', 'COUNT',
     'CURRENCY',
-    'DATA', 'DATE', 'DATE-COMPILED', 'DATE-WRITTEN', 'DAY', 'DAY-OF-WEEK',
+    'DATA', 'DATASET', 'DATE', 'DATE-COMPILED', 'DATE-WRITTEN', 'DAY', 'DAY-OF-WEEK',
     'DEBUGGING', 'DECIMAL-POINT', 'DECLARATIVES',
     'DELETE', 'DELIMITED', 'DELIMITER', 'DEPENDING', 'DESCENDING',
     'DISPLAY', 'DIVIDE', 'DIVISION', 'DOWN',
     'DUPLICATES', 'DYNAMIC',
-    'ELSE', 'END', 'END-ADD', 'END-CALL', 'END-COMPUTE', 'END-DELETE',
+    'EJECT', 'ELSE', 'END', 'END-ACCEPT', 'END-ADD', 'END-CALL', 'END-COMPUTE', 'END-DELETE',
     'END-DISPLAY', 'END-DIVIDE', 'END-EVALUATE', 'END-IF', 'END-INVOKE',
     'END-MULTIPLY', 'END-OF-PAGE', 'END-PERFORM', 'END-READ',
     'END-RECEIVE', 'END-RETURN', 'END-REWRITE', 'END-SEARCH',
     'END-START', 'END-STRING', 'END-SUBTRACT', 'END-UNSTRING', 'END-WRITE',
     'ENTER', 'ENTRY', 'ENVIRONMENT', 'EQUAL', 'EQUALS', 'ERROR',
-    'EVALUATE', 'EVERY', 'EXCEPTION', 'EXHIBIT', 'EXIT', 'EXTEND', 'EXTERNAL',
+    'EVALUATE', 'EVERY', 'EXAMINE', 'EXCEPTION', 'EXHIBIT', 'EXIT', 'EXTEND', 'EXTERNAL',
     'FALSE', 'FD', 'FILE', 'FILE-CONTROL', 'FILLER', 'FINAL', 'FIRST',
     'FLOAT-LONG', 'FLOAT-SHORT',
     'FOOTING', 'FOR', 'FROM', 'FUNCTION',
@@ -2308,7 +2356,8 @@ const COBOL_RESERVED_EXTENDED = new Set([
     'OPEN', 'OPTIONAL', 'OR', 'ORDER', 'ORGANIZATION', 'OTHER', 'OUTPUT',
     'OVERFLOW',
     'PACKED-DECIMAL', 'PADDING', 'PAGE', 'PAGE-COUNTER', 'PERFORM',
-    'PIC', 'PICTURE', 'PLUS', 'POINTER', 'POSITION', 'POSITIVE',
+    'PIC', 'PICTURE', 'PLUS', 'POINTER', 'POSITION', 'POSITIONING', 'POSITIVE',
+    'PREVIOUS',
     'PROCEDURE', 'PROCEDURES', 'PROCEED', 'PROGRAM', 'PROGRAM-ID',
     'QUOTE', 'QUOTES',
     'RANDOM', 'RD', 'READ', 'READY', 'RECEIVE', 'RECORD', 'RECORDS',
@@ -2523,7 +2572,7 @@ function collectParagraphs(lines) {
         ctx.update(raw, code);
         if (!ctx.inProcedure) continue;
         // Un paragrafo deve iniziare in Area A (primo carattere non-spazio del code)
-        if (code && !/^\s/.test(code)) {
+        if (startsInAreaA(lines, i, code)) {
             const upper = code.trim().toUpperCase().replace(/<[^>]*>/g, 'PLACEHOLDER');
             const paraMatch = upper.match(/^([A-Z0-9][\w-]*)\./);
             if (paraMatch && !COBOL_RESERVED_EXTENDED.has(paraMatch[1]) && !upper.includes(' SECTION')) {
@@ -2551,7 +2600,7 @@ function collectSections(lines) {
         const code = getCodeContent(raw);
         if (!code.trim()) continue;
         ctx.update(raw, code);
-        if (!ctx.inProcedure || /^\s/.test(code)) continue;
+        if (!ctx.inProcedure || !startsInAreaA(lines, i, code)) continue;
         const upper = code.trim().toUpperCase().replace(/<[^>]*>/g, 'PLACEHOLDER');
         const secMatch = upper.match(/^([A-Z0-9][\w-]*)\s+SECTION\b/);
         if (secMatch) {
@@ -2705,15 +2754,17 @@ function extractVariableRefs(lines) {
         const cut = copyCut.get(i);
         const upper = (cut === undefined ? code : code.substring(0, cut)).trim().toUpperCase();
         if (!upper) continue;
-        if (code && !/^\s/.test(code) && /^[A-Z0-9][\w-]*\.\s*$/.test(upper)) continue;
+        if (startsInAreaA(lines, i, code) && /^[A-Z0-9][\w-]*\.\s*$/.test(upper)) continue;
         // Header di SECTION (es. "INIZIO SECTION."): il nome non e' una variabile.
-        if (code && !/^\s/.test(code) && /^[A-Z0-9][\w-]*\s+SECTION\s*\.\s*$/.test(upper)) continue;
+        if (startsInAreaA(lines, i, code) && /^[A-Z0-9][\w-]*\s+SECTION\s*\.\s*$/.test(upper)) continue;
 
         let cleaned = stripLiterals(upper);
         const inlinePos = cleaned.indexOf('*>');
         if (inlinePos >= 0) cleaned = cleaned.substring(0, inlinePos);
         cleaned = cleaned.replace(/<[^>]*>/g, ' ');
         cleaned = cleaned.replace(/\bFUNCTION\s+[A-Z][A-Z0-9-]*/g, ' ');
+        // ACCEPT ... FROM DATE YYYYMMDD / DAY YYYYDDD: qualificatori del formato
+        cleaned = cleaned.replace(/\bFROM\s+(?:DATE\s+YYYYMMDD|DAY\s+YYYYDDD)(?![\w-])/g, 'FROM');
         // DFHRESP(NORMAL)/DFHVALUE(NOTFND): l'argomento e' una condizione di
         // ritorno CICS (costante), non una variabile del programma: va rimosso
         // insieme alla macro prima dell'estrazione dei token.
@@ -2907,7 +2958,7 @@ function loadCopyParagraphs(copyName, workspaceRoot) {
             if (isSkippable(raw)) continue;
             const code = getCodeContent(raw);
             if (!code.trim()) continue;
-            if (code && !/^\s/.test(code)) {
+            if (startsInAreaA(copyLines, i, code)) {
                 const upper = code.trim().toUpperCase();
                 const secMatch = upper.match(/^([A-Z0-9][\w-]*)\s+SECTION\b/);
                 if (secMatch) {
@@ -3033,7 +3084,7 @@ function checkUnsubscriptedOccurs(lines, workspaceRoot) {
         // Letterali mascherati (non rimossi) per non scambiare il testo di una stringa per una variabile
         const upper = maskLiterals(code).trim().toUpperCase();
         const colOffset = (currentSourceFormat === 'free' ? 0 : 7) + (code.length - code.trimStart().length);
-        if (code && !/^\s/.test(code) && /^[A-Z0-9][\w-]*\.\s*$/.test(upper)) continue;
+        if (startsInAreaA(lines, i, code) && /^[A-Z0-9][\w-]*\.\s*$/.test(upper)) continue;
         if (/^\s*(SEARCH|SORT|INITIALIZE)\b/.test(upper)) continue;
         for (const varName of occursVars) {
             if (reported.has(varName)) continue;
@@ -3083,15 +3134,22 @@ function checkUnsubscriptedOccurs(lines, workspaceRoot) {
 // ---------------------------------------------------------------------------
 // undefined-variable
 // ---------------------------------------------------------------------------
+const CICS_SYSTEM_COPYBOOKS = new Set(['DFHAID', 'DFHBMSCA']);
+
 function checkUndefinedVariables(lines, workspaceRoot) {
     const cfg = getRuleConfig('undefined-variable');
     if (!cfg.enabled) return [];
     const diags = [];
 
     const defined = collectDefinedSymbols(lines, false);
-    for (const cp of collectCopyTree(lines, workspaceRoot)) {
+    const copyTree = collectCopyTree(lines, workspaceRoot);
+    for (const cp of copyTree) {
         for (const s of loadCopySymbols(cp)) defined.add(s);
     }
+    // Copy di sistema CICS incluse ma non disponibili: i loro nomi iniziano per DFH
+    const hasUnresolvedCicsCopy = [lines, ...copyTree.map(cp => cp.lines)].some(src =>
+        collectCopyStatements(src).some(cs => CICS_SYSTEM_COPYBOOKS.has(cs.name)
+            && !(workspaceRoot && resolveCopybookPath(cs.name, workspaceRoot))));
     const paragraphs = collectParagraphs(lines);
     for (const p of paragraphs.keys()) defined.add(p);
     for (const s of collectSections(lines).sections.keys()) defined.add(s);
@@ -3100,6 +3158,7 @@ function checkUndefinedVariables(lines, workspaceRoot) {
     const reported = new Set();
 
     for (const { line, name } of refs) {
+        if (hasUnresolvedCicsCopy && name.startsWith('DFH')) continue;
         if (!defined.has(name) && !reported.has(name)) {
             diags.push(makeDiag(line, cfg.severity, 'undefined-variable',
                 msg('undefinedVariable', name),
@@ -3198,7 +3257,7 @@ function buildProcedureModel(lines) {
             currentSection = null;
             continue;
         }
-        if (!/^\s/.test(code)) {
+        if (startsInAreaA(lines, i, code)) {
             const sec = upper.match(/^([A-Z0-9][\w-]*)\s+SECTION\b[^.]*\.?/);
             if (sec && !COBOL_RESERVED_EXTENDED.has(sec[1])) {
                 currentSection = sec[1];
@@ -3891,7 +3950,7 @@ const ENV_DIVISION_PARAGRAPHS = new Set([
 const STATEMENT_START_VERBS = new Set([
     'ACCEPT', 'ADD', 'ALTER', 'CALL', 'CANCEL', 'CHAIN', 'CLOSE', 'COMPUTE',
     'CONTINUE', 'DELETE', 'DISABLE', 'DISPLAY', 'DIVIDE', 'ENABLE', 'ENTER',
-    'ENTRY', 'EVALUATE', 'EXEC', 'EXHIBIT', 'EXIT', 'FREE', 'GENERATE', 'GO',
+    'ENTRY', 'EVALUATE', 'EXAMINE', 'EXEC', 'EXHIBIT', 'EXIT', 'FREE', 'GENERATE', 'GO',
     'GOBACK', 'IF', 'INITIALIZE', 'INITIATE', 'INSPECT', 'INVOKE', 'MERGE',
     'MOVE', 'MULTIPLY', 'NEXT', 'OPEN', 'PERFORM', 'READ', 'READY', 'RECEIVE',
     'RELEASE', 'RESET', 'RETURN', 'REWRITE', 'SEARCH', 'SEND', 'SERVICE',
@@ -4330,6 +4389,169 @@ const FIGURATIVE_ALPHA = new Set([
     'LOW-VALUE', 'LOW-VALUES', 'QUOTE', 'QUOTES',
 ]);
 
+/** Istruzioni che non cambiano il valore di alcun campo. */
+const READ_ONLY_VERBS = new Set(['CONTINUE', 'DISPLAY', 'EXIT', 'GO', 'GOBACK', 'NEXT', 'STOP']);
+const ARITHMETIC_OR_SET_VERBS = new Set(['ADD', 'SUBTRACT', 'MULTIPLY', 'DIVIDE', 'COMPUTE', 'SET']);
+/** Parole di una frase condizionale (AT END, INVALID KEY, ...): cio' che segue puo' non essere eseguito. */
+const HANDLER_WORDS = new Set(['AT', 'END', 'INVALID', 'EXCEPTION', 'OVERFLOW', 'ERROR', 'EOP', 'END-OF-PAGE']);
+
+/**
+ * Operandi che una condizione garantisce numerici.
+ * @param {string[]} cond - parole della condizione
+ * @param {boolean} whenTrue - true: condizione vera (X NUMERIC in AND);
+ *                             false: condizione falsa (X NOT NUMERIC in OR)
+ * @returns {string[]}
+ */
+function numericOperands(cond, whenTrue) {
+    const split = (op) => {
+        const parts = [[]];
+        let depth = 0;
+        for (const w of cond) {
+            if (w === '(') depth++;
+            if (w === ')') depth--;
+            if (w === op && depth === 0) parts.push([]);
+            else parts[parts.length - 1].push(w);
+        }
+        return parts;
+    };
+    if (split(whenTrue ? 'OR' : 'AND').length > 1) return [];
+    const re = whenTrue ? /^(.+?)(?: IS)? NUMERIC$/ : /^(.+?)(?: IS)? NOT NUMERIC$/;
+    return split(whenTrue ? 'AND' : 'OR')
+        .map(p => (p.join(' ').match(re) || [])[1])
+        .filter(x => x && !/(?:^| )NOT(?: |$)/.test(x));
+}
+
+/**
+ * Righe che iniziano con una MOVE la cui sorgente e' gia' stata verificata con
+ * NUMERIC: nel ramo IF X NUMERIC, nel ramo ELSE di IF X NOT NUMERIC, oppure dopo
+ * un IF X NOT NUMERIC che esce (GO TO, GOBACK, ...). Il controllo vale solo per lo
+ * stesso identico operando (indici e reference modification compresi) e si perde
+ * appena il campo puo' essere cambiato: nel dubbio la MOVE viene segnalata.
+ * @param {string[]} lines
+ * @param {(name: string) => boolean} isElementary - il nome e' un campo elementare noto?
+ * @returns {Set<number>}
+ */
+function collectNumericGuardedMoves(lines, isElementary) {
+    const guarded = new Set();
+    /** @type {Array<{w: string, line: number, first: boolean}>} */
+    const words = [];
+    const ctx = new AnalysisContext();
+    for (let i = 0; i < lines.length; i++) {
+        if (isSkippable(lines[i])) continue;
+        const code = getCodeContent(lines[i]);
+        ctx.update(lines[i], code);
+        if (!ctx.inProcedure) continue;
+        const text = maskLiterals(code.toUpperCase()).replace(/\*>.*$/, '');
+        const found = text.match(/[A-Z0-9_][A-Z0-9_-]*|\.(?=\s|$)|[^\sA-Z0-9_,;]/g) || [];
+        found.forEach((w, k) => words.push({ w, line: i, first: k === 0 }));
+    }
+    if (!words.some(x => x.w === 'NUMERIC')) return guarded;
+
+    // Blocco: known = operandi numerici certi in quel punto; exits = il ramo THEN esce;
+    // handler = contiene una frase condizionale, quindi un'uscita non e' garantita.
+    const newBlock = (type, cond, known) => ({ type, cond, known: new Set(known), inElse: false, exits: false, handler: false });
+    let stack = [newBlock('BASE', [], [])];
+    const top = () => stack[stack.length - 1];
+    const forgetAll = () => stack.forEach(b => b.known.clear());
+    const forget = (names) => {
+        for (const b of stack) {
+            for (const operand of [...b.known]) {
+                if (operand.split(' ').some(w => names.includes(w))) b.known.delete(operand);
+            }
+        }
+    };
+    const closeTop = () => {
+        const b = stack.pop();
+        if (b.type !== 'IF' || b.inElse || !b.exits || b.handler || top().handler) return;
+        for (const x of numericOperands(b.cond, false)) top().known.add(x);
+    };
+    const findOpen = (test) => {
+        for (let j = stack.length - 1; j > 0; j--) if (test(stack[j])) return j;
+        return -1;
+    };
+    const isBoundary = (w) => STATEMENT_START_VERBS.has(w) || /^(?:\.|THEN|ELSE|WHEN|COPY|END-.+)$/.test(w);
+
+    for (let i = 0; i < words.length; i++) {
+        const { w, line, first } = words[i];
+        const readOperands = () => {
+            const out = [];
+            while (i + 1 < words.length && !isBoundary(words[i + 1].w)) out.push(words[++i].w);
+            return out;
+        };
+
+        if (w === 'EXIT' && words[i + 1] && words[i + 1].w === 'PERFORM') {
+            i++; // EXIT PERFORM [CYCLE]: PERFORM non apre un'istruzione
+            readOperands();
+            top().exits = true;
+        } else if (w === '.') {
+            while (stack.length > 1) closeTop();
+            top().handler = false;
+            const name = words[i + 1];
+            const after = words[i + 2];
+            if (name && after && (after.w === '.' || after.w === 'SECTION') && !COBOL_RESERVED_EXTENDED.has(name.w)) {
+                forgetAll(); // paragrafo: ci si arriva anche da altri punti
+            }
+        } else if (w === 'IF') {
+            const cond = readOperands();
+            stack.push(newBlock('IF', cond, numericOperands(cond, true)));
+        } else if (w === 'ELSE') {
+            const j = findOpen(b => b.type === 'IF' && !b.inElse);
+            if (j < 0) continue;
+            stack.length = j + 1;
+            top().inElse = true;
+            top().known = new Set(numericOperands(top().cond, false));
+        } else if (w === 'END-IF') {
+            const j = findOpen(b => b.type === 'IF');
+            if (j < 0) continue;
+            stack.length = j + 1;
+            closeTop();
+        } else if (w === 'EVALUATE' || w === 'SEARCH') {
+            readOperands();
+            if (w === 'SEARCH') forgetAll();
+            stack.push(newBlock(w, [], []));
+        } else if (w === 'WHEN') {
+            readOperands();
+            const j = findOpen(b => b.type === 'EVALUATE' || b.type === 'SEARCH');
+            if (j < 0) continue;
+            stack.length = j + 1;
+            top().known.clear();
+        } else if (w === 'END-EVALUATE' || w === 'END-SEARCH') {
+            const j = findOpen(b => 'END-' + b.type === w);
+            if (j > 0) stack.length = j;
+        } else if (w === 'MOVE') {
+            const operands = readOperands();
+            const to = operands.indexOf('TO');
+            const source = operands.slice(0, Math.max(to, 0)).join(' ');
+            if (first && stack.some(b => b.known.has(source))) guarded.add(line);
+            const targets = operands.slice(to + 1).join(' ')
+                .replace(/\([^)]*\)/g, ' ').replace(/ (?:OF|IN) \S+/g, ' ')
+                .split(/\s+/).filter(x => x && !COBOL_RESERVED_EXTENDED.has(x));
+            // Un gruppo (o un nome sconosciuto) puo' contenere il campo controllato
+            if (to < 0 || !targets.every(isElementary)) forgetAll();
+            else forget(targets);
+        } else if (ARITHMETIC_OR_SET_VERBS.has(w)) {
+            const operands = readOperands();
+            if (operands.includes('ERROR')) { top().handler = true; forgetAll(); }
+            forget(operands.filter(x => /[A-Z]/.test(x)));
+        } else if (READ_ONLY_VERBS.has(w)) {
+            const operands = readOperands();
+            if (operands.some(x => HANDLER_WORDS.has(x))) { top().handler = true; forgetAll(); }
+            const leaves = w === 'GOBACK' || (w === 'GO' && !operands.includes('DEPENDING')) ||
+                (w === 'STOP' && operands[0] === 'RUN') || (w === 'EXIT' && operands.length > 0);
+            if (leaves) top().exits = true;
+        } else if (w === 'EXEC') {
+            while (i + 1 < words.length && words[i].w !== 'END-EXEC') i++;
+            forgetAll();
+        } else if (w !== 'THEN' && isBoundary(w)) {
+            // Tutto il resto (PERFORM, CALL, READ, ...) puo' cambiare il campo
+            const operands = readOperands();
+            if (w === 'END-PERFORM' || operands.some(x => HANDLER_WORDS.has(x))) top().handler = true;
+            forgetAll();
+        }
+    }
+    return guarded;
+}
+
 function checkMoveAlphaToNumeric(lines, workspaceRoot) {
     const cfg = getRuleConfig('move-alphanumeric-to-numeric');
     if (!cfg.enabled) return [];
@@ -4338,6 +4560,7 @@ function checkMoveAlphaToNumeric(lines, workspaceRoot) {
     const { alphanumericVars, numericVars } = collectDataItemTypesWithCopy(lines, workspaceRoot);
     if (numericVars.size === 0) return diags;
 
+    const guardedLines = collectNumericGuardedMoves(lines, n => alphanumericVars.has(n) || numericVars.has(n));
     const ctx = new AnalysisContext();
     let inMove = false;
     let moveStartLine = -1;
@@ -4345,7 +4568,8 @@ function checkMoveAlphaToNumeric(lines, workspaceRoot) {
 
     const flush = () => {
         if (inMove && moveStmt) {
-            _checkMoveStatement(moveStmt, moveStartLine, alphanumericVars, numericVars, diags, cfg);
+            _checkMoveStatement(moveStmt, moveStartLine, alphanumericVars, numericVars, diags, cfg,
+                guardedLines.has(moveStartLine));
         }
         inMove = false;
         moveStmt = '';
@@ -4404,9 +4628,11 @@ function _isNumericLiteralContent(content) {
 
 /**
  * Analizza una singola istruzione MOVE per individuare lo spostamento di un
- * valore alfanumerico in una o piu' variabili numeriche.
+ * valore alfanumerico in una o piu' variabili numeriche. Una variabile alfanumerica
+ * e' COBOL valido ma rischioso (variableSeverity) e non viene segnalata se e' gia'
+ * stata verificata con NUMERIC (guarded); una costante non numerica e' un errore.
  */
-function _checkMoveStatement(stmt, lineNum, alphanumericVars, numericVars, diags, cfg) {
+function _checkMoveStatement(stmt, lineNum, alphanumericVars, numericVars, diags, cfg, guarded) {
     // Eccezione: FUNCTION NUMVAL / NUMVAL-C converte l'alfanumerico in numerico,
     // quindi l'uso e' legittimo.
     if (/\bFUNCTION\s+NUMVAL(?:-C)?\b/.test(stmt)) return;
@@ -4437,6 +4663,7 @@ function _checkMoveStatement(stmt, lineNum, alphanumericVars, numericVars, diags
 
     // Determina se la sorgente e' un valore alfanumerico e la sua etichetta.
     let isAlpha = false;
+    let isVariable = false;
     let srcLabel = srcPart;
 
     const litRef = srcPart.match(/^@LIT(\d+)@$/);
@@ -4454,11 +4681,12 @@ function _checkMoveStatement(stmt, lineNum, alphanumericVars, numericVars, diags
         const idMatch = srcPart.match(/^([A-Z][A-Z0-9-]*[A-Z0-9]|[A-Z])/);
         if (idMatch && alphanumericVars.has(idMatch[1])) {
             isAlpha = true;
+            isVariable = true;
             srcLabel = idMatch[1];
         }
     }
 
-    if (!isAlpha) return;
+    if (!isAlpha || (isVariable && guarded)) return;
 
     // Estrai le variabili di destinazione (ignorando le maschere literal e i subscript/indici).
     // I subscript/indici di tabella sono tra parentesi: MOVE X TO TAB(I2) -> I2 e' l'indice,
@@ -4471,8 +4699,8 @@ function _checkMoveStatement(stmt, lineNum, alphanumericVars, numericVars, diags
         if (COBOL_RESERVED_EXTENDED.has(dest)) continue;
         if (reported.has(dest)) continue;
         if (numericVars.has(dest)) {
-            diags.push(makeDiag(lineNum, cfg.severity, 'move-alphanumeric-to-numeric',
-                msg('moveAlphaToNumeric', srcLabel, dest),
+            diags.push(makeDiag(lineNum, isVariable ? cfg.variableSeverity : cfg.severity, 'move-alphanumeric-to-numeric',
+                msg(isVariable ? 'moveAlphaVarToNumeric' : 'moveAlphaToNumeric', srcLabel, dest),
                 undefined, undefined, dest));
             reported.add(dest);
         }
@@ -4498,8 +4726,8 @@ function checkDuplicateParagraph(lines) {
         if (!code.trim()) continue;
         ctx.update(raw, code);
         if (!ctx.inProcedure) continue;
-        // Header di paragrafo/sezione: iniziano in Area A (nessuno spazio iniziale)
-        if (/^\s/.test(code)) continue;
+        // Header di paragrafo/sezione: iniziano in Area A
+        if (!startsInAreaA(lines, i, code)) continue;
         const upper = code.trim().toUpperCase().replace(/<[^>]*>/g, 'PLACEHOLDER');
         if (/^([A-Z0-9][\w-]*)\s+SECTION\s*\.\s*$/.test(upper)) { seen = new Map(); continue; }
         const paraMatch = upper.match(/^([A-Z0-9][\w-]*)\s*\./);
@@ -5047,14 +5275,15 @@ function computeSuppressions(lines) {
  * @param {string} text - Contenuto del file
  * @param {string} [workspaceRoot] - Root del workspace per risolvere le copy
  * @param {string} [fileBaseName] - Nome del file senza estensione, per il check program-id-filename
- * @param {{copyAware?: boolean, parentText?: string, parentCopyLine?: number}} [opts] - copyAware: le regole che dipendono dal programma
+ * @param {{copyAware?: boolean, parentText?: string, parentCopyLine?: number, sourcePath?: string}} [opts] - copyAware: le regole che dipendono dal programma
  *   (unused/undefined-*) sono nascoste sulle copybook; parentText: testo del programma da cui la copy e' stata
- *   aperta, con cui unused-variable valuta l'uso dei campi
+ *   aperta, con cui unused-variable valuta l'uso dei campi; sourcePath: programma rispetto a cui risolvere
+ *   ${fileDirname} nelle cartelle delle copy
  * @returns {vscode.Diagnostic[]}
  */
 function runLinter(text, workspaceRoot, fileBaseName, opts) {
     try {
-        return lintSource(text, workspaceRoot, fileBaseName, opts);
+        return withCopySource(opts && opts.sourcePath, () => lintSource(text, workspaceRoot, fileBaseName, opts));
     } finally {
         // Anche su eccezione: la cache non deve mai sopravvivere al run
         lineCache = null;

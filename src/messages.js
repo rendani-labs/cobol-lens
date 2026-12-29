@@ -256,6 +256,10 @@ const MESSAGES = {
         it: (src, dest) => `Valore alfanumerico ${src} spostato (MOVE) nella variabile numerica '${dest}'. Possibile errore di tipo a runtime (usare FUNCTION NUMVAL per la conversione).`,
         en: (src, dest) => `Alphanumeric value ${src} moved (MOVE) into numeric variable '${dest}'. Possible runtime type error (use FUNCTION NUMVAL to convert).`,
     },
+    moveAlphaVarToNumeric: {
+        it: (src, dest) => `Variabile alfanumerica ${src} spostata (MOVE) nella variabile numerica '${dest}' senza un controllo NUMERIC riconoscibile. Verificarla prima con IF ${src} NUMERIC oppure convertirla con FUNCTION NUMVAL.`,
+        en: (src, dest) => `Alphanumeric variable ${src} moved (MOVE) into numeric variable '${dest}' without a recognizable NUMERIC check. Test it first with IF ${src} NUMERIC or convert it with FUNCTION NUMVAL.`,
+    },
     duplicateParagraph: {
         it: (name, firstLine) => `Il paragrafo '${name}' e' gia' definito alla riga ${firstLine} nella stessa sezione. Un nome duplicato rende ambiguo il PERFORM.`,
         en: (name, firstLine) => `Paragraph '${name}' is already defined at line ${firstLine} in the same section. A duplicate name makes PERFORM ambiguous.`,

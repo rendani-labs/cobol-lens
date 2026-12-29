@@ -4,7 +4,7 @@
 const vscode = require('vscode');
 const path = require('path');
 const fs = require('fs');
-const { resolveCopybookPath, COPY_REGEX, isComment, COBOL_RESERVED, parseCallStatement, resolveProgramPath, parseValueClause, findConditionNames, findConditionParent, expandCopyText, findExecBlocks, classifyWriteOccurrence } = require('./cobol-parser');
+const { resolveCopybookPath, resolveSearchFolders, withCopySource, COPY_REGEX, isComment, COBOL_RESERVED, parseCallStatement, resolveProgramPath, parseValueClause, findConditionNames, findConditionParent, expandCopyText, findExecBlocks, classifyWriteOccurrence } = require('./cobol-parser');
 const { SymbolIndex } = require('./symbol-index');
 const { runLinter, detectCopyFile } = require('./cobol-linter');
 const { computeFieldSize, collectLayout, computeFieldInfoAt, setBinaryStorageMode } = require('./cobol-layout');
@@ -171,7 +171,7 @@ function resolveCallProgramPath(document, callInfo) {
         if (!literal) return undefined;
         programName = literal;
     }
-    return resolveProgramPath(programName, wsRoot);
+    return withCopySource(document.uri.fsPath, () => resolveProgramPath(programName, wsRoot));
 }
 
 /**
@@ -238,7 +238,7 @@ class CobolDefinitionProvider {
             if (position.character >= copyKeywordStart && position.character <= nameEnd) {
                 const { fsPath: wsRoot } = getWorkspaceRoot(document);
                 if (!wsRoot) return undefined;
-                const resolved = resolveCopybookPath(copyInfo.copyName, wsRoot);
+                const resolved = withCopySource(document.uri.fsPath, () => resolveCopybookPath(copyInfo.copyName, wsRoot));
                 if (resolved) {
                     notePendingCopyParent(resolved, document, position.line);
                     return new vscode.Location(vscode.Uri.file(resolved), new vscode.Position(0, 0));
@@ -308,7 +308,7 @@ class CobolHoverProvider {
                     position.line, nameEnd
                 );
                 if (wsRoot) {
-                    const resolved = resolveCopybookPath(copyInfo.copyName, wsRoot);
+                    const resolved = withCopySource(document.uri.fsPath, () => resolveCopybookPath(copyInfo.copyName, wsRoot));
                     const content = new vscode.MarkdownString();
                     if (resolved) {
                         const relPath = path.relative(wsRoot, resolved);
@@ -368,7 +368,7 @@ class CobolHoverProvider {
             if (sym.type === 'variable') {
                 const fileLines = getFileLines(document, sym.filePath);
                 if (fileLines) {
-                    const sizeInfo = computeFieldSize(fileLines, sym.line, wsRoot);
+                    const sizeInfo = withCopySource(document.uri.fsPath, () => computeFieldSize(fileLines, sym.line, wsRoot));
                     if (sizeInfo) {
                         const label = sizeInfo.isGroup ? msg('hoverAreaSize') : msg('hoverSize');
                         content.appendMarkdown(`**${label}:** ${sizeInfo.size} byte\n\n`);
@@ -377,7 +377,7 @@ class CobolHoverProvider {
                     const cfg = vscode.workspace.getConfiguration('cobolLens');
                     if (cfg.get('inlayHints.enabled', true)
                         && cfg.get('inlayHints.display', 'inline') === 'hover') {
-                        const info = computeFieldInfoAt(fileLines, sym.line, wsRoot);
+                        const info = withCopySource(document.uri.fsPath, () => computeFieldInfoAt(fileLines, sym.line, wsRoot));
                         if (info) {
                             content.appendMarkdown(`**${msg('hoverPosition')}:** ${info.offset + 1}\n\n`);
                         }
@@ -450,7 +450,7 @@ class CobolCopyLinkProvider {
 
             const copyInfo = parseCopyFromLine(line);
             if (copyInfo) {
-                const resolved = resolveCopybookPath(copyInfo.copyName, wsRoot);
+                const resolved = withCopySource(document.uri.fsPath, () => resolveCopybookPath(copyInfo.copyName, wsRoot));
                 if (resolved) {
                     const range = new vscode.Range(
                         i, copyInfo.nameStart,
@@ -516,7 +516,7 @@ class CobolExpandContentProvider {
             wsRoot = folders && folders.length ? folders[0].uri.fsPath : path.dirname(origPath);
         }
 
-        const expanded = expandCopyText(content.split(/\r?\n/), wsRoot, {});
+        const expanded = withCopySource(origPath, () => expandCopyText(content.split(/\r?\n/), wsRoot, {}));
         const header = [
             '      *================================================================',
             '      * ' + msg('expandHeader'),
@@ -617,11 +617,11 @@ class CobolCopyTreeProvider {
         if (!wsRoot) return [];
         // Usa il testo in memoria del file attivo (puo' contenere modifiche non salvate).
         const rootPath = this._document.uri.fsPath;
-        const roots = buildCopyTree(rootPath, wsRoot, {
+        const roots = withCopySource(rootPath, () => buildCopyTree(rootPath, wsRoot, {
             read: (p) => (p === rootPath
                 ? this._document.getText()
                 : fs.readFileSync(p, 'utf-8'))
-        });
+        }));
         return roots.map(n => new CopyTreeItem(n, rootPath, n.line));
     }
 }
@@ -1232,8 +1232,7 @@ class CobolCopyCompletionProvider {
         /** @type {vscode.CompletionItem[]} */
         const items = [];
 
-        for (const folder of folders) {
-            const folderPath = path.join(wsRoot, folder);
+        for (const folderPath of withCopySource(document.uri.fsPath, () => resolveSearchFolders(folders, wsRoot))) {
             if (!fs.existsSync(folderPath)) continue;
 
             try {
@@ -1247,7 +1246,7 @@ class CobolCopyCompletionProvider {
                     seen.add(copyName.toUpperCase());
 
                     const item = new vscode.CompletionItem(copyName, vscode.CompletionItemKind.File);
-                    item.detail = `Copybook in ${folder}/`;
+                    item.detail = `Copybook in ${path.relative(wsRoot, folderPath).replace(/\\/g, '/')}/`;
                     item.insertText = copyName;
                     items.push(item);
                 }
@@ -1761,7 +1760,7 @@ class CobolInlayHintsProvider {
 
         /** @type {vscode.InlayHint[]} */
         const hints = [];
-        const layout = collectLayout(lines, wsRoot);
+        const layout = withCopySource(document.uri.fsPath, () => collectLayout(lines, wsRoot));
         for (const item of layout) {
             if (item.fromCopy) continue;          // solo il file principale
             if (item.size <= 0) continue;         // salta 88/66 e dimensioni ignote
@@ -1928,7 +1927,7 @@ function showRecordLayout() {
     const document = editor.document;
     const lines = document.getText().split(/\r?\n/);
     const { fsPath: wsRoot } = getWorkspaceRoot(document);
-    const layout = collectLayout(lines, wsRoot);
+    const layout = withCopySource(document.uri.fsPath, () => collectLayout(lines, wsRoot));
 
     const title = `${msg('recordLayoutTitle')} - ${path.basename(document.fileName)}`;
     const body = buildRecordLayoutHtml(layout);
@@ -2513,7 +2512,7 @@ function updateDiagnostics(document) {
     // Esegue il linter integrato (include gia' il check mismatched-copy)
     let diagnostics;
     try {
-        diagnostics = runLinter(document.getText(), workspaceRoot, fileBaseName, { copyAware: true, parentText, parentCopyLine: link ? link.line : -1 });
+        diagnostics = runLinter(document.getText(), workspaceRoot, fileBaseName, { copyAware: true, parentText, parentCopyLine: link ? link.line : -1, sourcePath: link ? link.parent : document.fileName });
     } catch (e) {
         // Senza questo try/catch un'eccezione nel linter lascia il Problems
         // panel silenziosamente vuoto, senza alcuna traccia visibile.

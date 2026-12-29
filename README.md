@@ -217,7 +217,7 @@ Add these settings to your workspace `.vscode/settings.json`:
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `cobolLens.copyFolders` | `["Copy", "Copy_DR", "Copy_Prod"]` | Folders to search for copybooks (relative to workspace root) |
+| `cobolLens.copyFolders` | `["Copy", "Copy_DR", "Copy_Prod"]` | Folders to search for copybooks, in order: relative to the workspace root, absolute, or relative to the open file with `${fileDirname}` (e.g. `${fileDirname}/../Copy`) |
 | `cobolLens.copyExtensions` | `["", ".cpy", ".CPY", ".COPY", ".copy"]` | File extensions to try when resolving copybook names |
 | `cobolLens.ignoredCopybooks` | `["DFHBMSCA", "DFHAID"]` | Copybooks excluded from unresolved COPY diagnostics |
 | `cobolLens.language` | `"auto"` | Language of linter diagnostic messages: `auto` (follow VS Code), `it`, or `en` |
@@ -270,7 +270,7 @@ Each rule has `.enabled` (boolean) and `.severity` (`"error"`, `"warning"`, or `
 | `ws-level-spacing` | off | warning | Exactly 1 space between level number and variable name |
 | `end-structure` | on | warning | Every IF/PERFORM/EVALUATE/SEARCH must have its END- counterpart; also a CALL/UNSTRING with ON EXCEPTION/ON OVERFLOW inside an IF, EVALUATE, SEARCH, inline PERFORM or the handler of another statement |
 | `end-structure-strict` | off | warning | Every CALL/UNSTRING must be closed by END-CALL/END-UNSTRING instead of a period, the next statement or the end of the containing structure (optional structured style) |
-| `string-delimited` | on | error | STRING must have a DELIMITED BY clause before INTO |
+| `string-delimited` | on | warning | STRING must have a DELIMITED BY clause before INTO |
 | `undefined-variable` | on | error | Variables used must be defined in program or copybooks |
 | `undefined-paragraph` | on | error | Every PERFORM must reference a defined paragraph |
 | `unused-paragraph` | on | warning | Flags paragraphs that are never reached: no PERFORM, THRU range, GO TO or fall-through from the previous paragraph (independent of naming conventions such as -EX) |
@@ -295,7 +295,7 @@ Each rule has `.enabled` (boolean) and `.severity` (`"error"`, `"warning"`, or `
 | `chars-after-period` | on | error | Non-whitespace content after a statement period |
 | `compute-multiline-asterisk` | on | warning | Multi-line COMPUTE where a line ends with `*` (breaks CICS precompiler) |
 | `alphanumeric-in-compute` | on | error | Alphanumeric variable used in COMPUTE/ADD/SUBTRACT/MULTIPLY/DIVIDE |
-| `move-alphanumeric-to-numeric` | on | error | Alphanumeric value (literal, figurative constant or alphanumeric variable) moved into a numeric variable; `FUNCTION NUMVAL` is excluded |
+| `move-alphanumeric-to-numeric` | on | error / warning | Alphanumeric value moved into a numeric variable: error for a literal or figurative constant (`.severity`), warning for a variable (`.variableSeverity`). `FUNCTION NUMVAL` and variables already tested with `NUMERIC` are excluded |
 | `duplicate-paragraph` | on | error | Two paragraphs with the same name in the same section (makes PERFORM ambiguous) |
 | `alter-statement` | on | warning | Use of ALTER (rewrites a GO TO target at runtime, hard to maintain) |
 | `next-sentence` | on | warning | Use of NEXT SENTENCE (deprecated and fragile; use CONTINUE) |

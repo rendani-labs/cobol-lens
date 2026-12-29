@@ -25,8 +25,9 @@ const REPLACING_PAIR_REGEX = /==([^=]+)==\s+BY\s+==([^=]*)==/gi;
  * Le prime 6 colonne (area sequenza) possono contenere qualsiasi carattere
  * (numeri di sequenza, tag di modifica, spazi); la col 7 (indicatore) è
  * gestita separatamente da isComment().
+ * Il nome puo' contenere un segnaposto da REPLACING: :TAG:-CAMPO o (TAG)-CAMPO.
  */
-const VARIABLE_DEF_REGEX = /^.{0,6}\s+(0[1-9]|[1-4]\d|66|77|88)\s+([A-Za-z:][A-Za-z0-9:-]*)/i;
+const VARIABLE_DEF_REGEX = /^.{0,6}\s+(0[1-9]|[1-4]\d|66|77|88)\s+((?:[A-Za-z:]|\([A-Za-z0-9-]+\))(?:[A-Za-z0-9:-]|\([A-Za-z0-9-]+\))*)/i;
 
 /**
  * Regex per definizioni di paragrafi (nome che inizia in area A, colonne 8-11).
@@ -76,7 +77,8 @@ const COBOL_RESERVED = new Set([
     'DISPLAY-1', 'INDEX', 'POINTER', 'OBJECT', 'REFERENCE',
     'ASCENDING', 'DESCENDING', 'DEPENDING', 'INDEXED',
     'GLOBAL', 'EXTERNAL', 'SYNCHRONIZED', 'JUSTIFIED',
-    'BLANK', 'SIGN', 'LEADING', 'TRAILING', 'SEPARATE'
+    'BLANK', 'SIGN', 'LEADING', 'TRAILING', 'SEPARATE',
+    'EJECT', 'SKIP1', 'SKIP2', 'SKIP3'
 ]);
 
 /**
@@ -259,7 +261,8 @@ function applyReplacements(symbols, replacements) {
  */
 function parseCobolSymbols(filePath, content, workspaceRoot, visitedCopybooks, initialDivision) {
     if (!visitedCopybooks) {
-        visitedCopybooks = new Set();
+        return withCopySource(filePath, () =>
+            parseCobolSymbols(filePath, content, workspaceRoot, new Set(), initialDivision));
     }
 
     /** @type {CobolSymbol[]} */
@@ -433,6 +436,54 @@ function parseCobolSymbols(filePath, content, workspaceRoot, visitedCopybooks, i
     return symbols;
 }
 
+const FILE_DIR_VARIABLE = '${fileDirname}';
+
+/**
+ * Cartella del programma analizzato, per le cartelle configurate con
+ * ${fileDirname}. Impostata solo da withCopySource.
+ * @type {string | null}
+ */
+let copySourceDir = null;
+
+/**
+ * Esegue fn (sincrona) risolvendo ${fileDirname} rispetto a filePath. Nelle
+ * chiamate annidate vale il file piu' esterno: le copy di una copy si cercano
+ * a partire dal programma.
+ * @template T
+ * @param {string | undefined} filePath
+ * @param {() => T} fn
+ * @returns {T}
+ */
+function withCopySource(filePath, fn) {
+    if (copySourceDir !== null || !filePath) return fn();
+    copySourceDir = path.dirname(filePath);
+    try {
+        return fn();
+    } finally {
+        copySourceDir = null;
+    }
+}
+
+/**
+ * Percorsi assoluti delle cartelle configurate: relative alla root del
+ * workspace, assolute o con ${fileDirname} (saltate se il file non e' noto).
+ * @param {string[]} folders
+ * @param {string} workspaceRoot
+ * @returns {string[]}
+ */
+function resolveSearchFolders(folders, workspaceRoot) {
+    const out = [];
+    for (const folder of folders) {
+        let f = String(folder);
+        if (f.includes(FILE_DIR_VARIABLE)) {
+            if (copySourceDir === null) continue;
+            f = f.split(FILE_DIR_VARIABLE).join(copySourceDir);
+        }
+        out.push(path.resolve(workspaceRoot, f));
+    }
+    return out;
+}
+
 /**
  * Risolve il path di una copybook cercando nelle cartelle configurate.
  * @param {string} copyName
@@ -444,8 +495,7 @@ function resolveCopybookPath(copyName, workspaceRoot) {
     const folders = config.get('copyFolders', ['Copy', 'Copy_DR', 'Copy_Prod']);
     const extensions = config.get('copyExtensions', ['', '.cpy', '.CPY', '.COPY', '.copy']);
 
-    for (const folder of folders) {
-        const folderPath = path.join(workspaceRoot, folder);
+    for (const folderPath of resolveSearchFolders(folders, workspaceRoot)) {
         for (const ext of extensions) {
             const filePath = path.join(folderPath, copyName + ext);
             if (fs.existsSync(filePath)) {
@@ -501,8 +551,7 @@ function resolveProgramPath(programName, workspaceRoot) {
     const folders = config.get('programFolders', ['', 'src', 'Source', 'source', 'cbl', 'CBL', 'Cobol', 'COBOL']);
     const extensions = config.get('programExtensions', ['.CBL', '.cbl', '.cob', '.COB', '.cobol', '.COBOL', '']);
 
-    for (const folder of folders) {
-        const folderPath = folder ? path.join(workspaceRoot, folder) : workspaceRoot;
+    for (const folderPath of resolveSearchFolders(folders, workspaceRoot)) {
         for (const ext of extensions) {
             const filePath = path.join(folderPath, programName + ext);
             if (fs.existsSync(filePath)) {
@@ -894,6 +943,8 @@ function classifyWriteOccurrence(lineText, occStart) {
 module.exports = {
     parseCobolSymbols,
     resolveCopybookPath,
+    resolveSearchFolders,
+    withCopySource,
     parseCallStatement,
     resolveProgramPath,
     parseDataLevel,

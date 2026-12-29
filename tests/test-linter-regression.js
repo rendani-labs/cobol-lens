@@ -5348,6 +5348,192 @@ function runDecimalPeriodTests() {
   console.log('OK - test regressione punto decimale come terminatore / INTO nel letterale superati');
 }
 
+// Segnalazioni false viste su programmi che compilano, e cartelle delle copy fuori dal workspace.
+function runBlock5Tests() {
+  const { runLinter } = require('../src/cobol-linter');
+  const { resolveCopybookPath, parseCobolSymbols, expandCopyText, withCopySource } = require('../src/cobol-parser');
+  const pgm = (data, proc, name) => [
+    '       IDENTIFICATION DIVISION.', '       PROGRAM-ID. ' + (name || 'PGM-B5') + '.', '       DATA DIVISION.',
+    '       WORKING-STORAGE SECTION.', ...data, '       PROCEDURE DIVISION.', '       MAIN.', ...proc, ''].join('\n');
+  const lint = (text, opts) => runLinter(text, workDir, undefined, opts);
+  const of = (diags, code) => diags.filter(d => String(d.code) === code);
+  const errors = [];
+  const check = (cond, message) => { if (!cond) errors.push(message); };
+
+  // ACCEPT ... FROM DATE YYYYMMDD / DAY YYYYDDD: qualificatori, non variabili
+  let d = lint(pgm(['       01 WS-D                       PIC 9(8).'],
+    ['           ACCEPT WS-D FROM DATE YYYYMMDD.', '           ACCEPT WS-D FROM DAY YYYYDDD.', '           STOP RUN.']));
+  check(of(d, 'undefined-variable').length === 0, 'YYYYMMDD/YYYYDDD dopo FROM DATE/DAY non sono variabili');
+  d = lint(pgm(['       01 WS-D                       PIC 9(8).'], ['           MOVE YYYYMMDD TO WS-D.', '           STOP RUN.']));
+  check(of(d, 'undefined-variable').length === 1, 'YYYYMMDD fuori da FROM DATE resta un nome utente');
+
+  // EJECT / SKIP1: direttive di stampa, in qualunque divisione
+  d = lint(pgm(['       01 WS-A                       PIC 9.', '           EJECT', '       WS-B                          PIC 9.'],
+    ['           MOVE 1 TO WS-A.', '           GO TO FINE.', '           EJECT', '       MAI-RAGGIUNTO.', '           MOVE 2 TO WS-A.',
+      '           EJECT', '       FINE.', '           STOP RUN.']));
+  check(!of(d, 'undefined-variable').some(x => /EJECT/.test(x.message)), 'EJECT non e\' una variabile');
+  check(!of(d, 'missing-level').some(x => /EJECT/.test(x.message)), 'EJECT non e\' un dato senza livello');
+  check(of(d, 'missing-level').some(x => /WS-B/.test(x.message)), 'il dato senza livello dopo EJECT va segnalato');
+  check(of(d, 'unused-paragraph').some(x => /MAI-RAGGIUNTO/.test(x.message)), 'EJECT dopo un GO TO non rende raggiungibile il paragrafo');
+
+  const eject73 = '           EJECT'.padEnd(72) + '00310006';
+  d = lint(pgm(['       01 WS-A                       PIC 9.', eject73], ['           STOP RUN.']));
+  check(of(d, 'col72').some(x => x.range.start.line === 5), 'col72 vale anche per le righe EJECT');
+
+  // "GOBACK." da solo e' un'istruzione, non il nome di un paragrafo
+  d = lint(pgm([], ['           GO TO CHIUDI.', '       CHIUDI-X1.', '           CONTINUE.', '       ULTIMO.', '           GOBACK.']));
+  check(!of(d, 'empty-paragraph').some(x => /ULTIMO/.test(x.message)), 'un paragrafo con solo GOBACK non e\' vuoto');
+  check(of(d, 'empty-paragraph').some(x => /CHIUDI-X1/.test(x.message)), 'un paragrafo con solo CONTINUE resta vuoto');
+
+  // Parole chiave mancanti: verbo EXAMINE, POSITIONING, END-ACCEPT, READ PREVIOUS, DATASET in EXEC CICS
+  d = lint(pgm(['       01 WS-A                       PIC X.', '       01 WS-F                       PIC X.'],
+    ["           EXAMINE WS-A REPLACING ALL '.' BY ' '.", '           WRITE WS-F AFTER POSITIONING WS-A.',
+      '           ACCEPT WS-A FROM ENVIRONMENT-VALUE', "              ON EXCEPTION MOVE 'E' TO WS-A", '           END-ACCEPT.',
+      '           READ WS-F PREVIOUS.', '           EXEC CICS ENDBR DATASET (WS-A) END-EXEC.', '           STOP RUN.']));
+  check(of(d, 'undefined-variable').length === 0, 'parole chiave: ' + of(d, 'undefined-variable').map(x => x.message).join(' / '));
+  d = lint(pgm(['       01 WS-A                       PIC X.'],
+    ["           MOVE 'A' TO WS-A. EXAMINE WS-A REPLACING ALL 'A' BY 'B'.", '           STOP RUN.']));
+  check(of(d, 'chars-after-period').length === 0, 'EXAMINE puo\' iniziare una frase dopo il punto');
+
+  // DFHAID / DFHBMSCA stanno nel prodotto CICS, non nel workspace: i loro nomi iniziano per DFH
+  const cics = (copies) => lint(pgm([...copies, '       01 WS-A                       PIC X.'],
+    ['           IF EIBAID = DFHENTER MOVE DFHBMASB TO WS-A.', '           MOVE WS-NO TO WS-A.', '           STOP RUN.']));
+  const undef = (diags) => of(diags, 'undefined-variable').map(x => (/'([^']+)'/.exec(x.message) || [])[1]).sort().join();
+  check(undef(cics(['       COPY DFHAID.', '       COPY DFHBMSCA.'])) === 'WS-NO', 'costanti CICS con le COPY di sistema: resta solo WS-NO');
+  check(undef(cics([])) === 'DFHBMASB,DFHENTER,WS-NO', 'costanti CICS senza COPY: vanno segnalate');
+
+  // REPLACING ==(TAG)==: segnaposto tra parentesi
+  const copyDir = path.join(workDir, 'Copy');
+  ensureDir(copyDir);
+  fs.writeFileSync(path.join(copyDir, 'CPB5TAG'), ['       01 (TAG).', '          05 (TAG)-CHIAVE            PIC X(8).',
+    '          05 (TAG)-RIGA OCCURS 3     PIC 9(4).', ''].join('\n'), 'utf8');
+  const tagPgm = pgm(['       COPY CPB5TAG', '            REPLACING ==(TAG)== BY ==WS-OLD==.'],
+    ["           MOVE 'A' TO WS-OLD-CHIAVE.", '           INITIALIZE WS-OLD.', '           DISPLAY WS-OLD-RIGA(1).', '           STOP RUN.'], 'PGM-TAG');
+  d = lint(tagPgm);
+  check(of(d, 'undefined-variable').length === 0, 'REPLACING ==(TAG)==: ' + of(d, 'undefined-variable').map(x => x.message).join(' / '));
+  const syms = parseCobolSymbols(path.join(workDir, 'PGM-TAG.CBL'), tagPgm, workDir).map(x => x.name);
+  check(syms.includes('WS-OLD-CHIAVE') && syms.includes('WS-OLD'), 'REPLACING ==(TAG)==: simboli per la navigazione');
+  check(expandCopyText(tagPgm.split('\n'), workDir, { markers: false }).some(l => /05 WS-OLD-CHIAVE /.test(l)),
+    'REPLACING ==(TAG)==: testo espanso');
+
+  // Area A = colonne 8-11: il paragrafo puo' iniziare anche a colonna 9, 10 o 11
+  d = lint(pgm(['       01 WS-A                       PIC 9.'],
+    ['           PERFORM LEGGI THRU LEGGI-EX.', '           IF WS-A = 1 GO TO CHIUDI.', '           STOP RUN.',
+      '        LEGGI.', '           MOVE 1 TO WS-A.', '          LEGGI-EX.', '           EXIT.', '        CHIUDI. STOP RUN.']));
+  for (const code of ['undefined-paragraph', 'undefined-variable', 'unused-paragraph', 'perform-thru-order', 'perform-thru-mismatch']) {
+    check(of(d, code).length === 0, 'paragrafi a colonna 9-11: ' + code + ' ' + of(d, code).map(x => x.message).join(' / '));
+  }
+  d = lint(pgm(['       01 WS-A                       PIC 9.'],
+    ['           PERFORM', '          LEGGI.', '           STOP RUN.', '       LEGGI.', '           MOVE 1 TO WS-A.']));
+  check(of(d, 'duplicate-paragraph').length === 0, 'operando rientrato su riga nuova: la frase e\' aperta, non e\' un paragrafo');
+  d = lint(pgm(['       01 WS-A                       PIC 9.'],
+    ['           PERFORM LEGGI.', '           STOP RUN.', '           LEGGI.', '           MOVE 1 TO WS-A.']));
+  check(of(d, 'undefined-paragraph').length === 1, 'colonna 12 e\' area B: non e\' un paragrafo');
+
+  const sysDir = path.join(workDir, 'b5', 'sistema');
+  ensureDir(sysDir);
+  fs.writeFileSync(path.join(sysDir, 'DFHAID'), "       01 DFHAID.\n          05 DFHENTER                PIC X VALUE '1'.\n", 'utf8');
+  mockConfig['cobolLens'].copyFolders = ['b5/sistema'];
+  try {
+    check(undef(cics(['       COPY DFHAID.'])) === 'DFHBMASB,WS-NO', 'copy di sistema presente su disco: valgono i nomi che contiene');
+  } finally {
+    mockConfig['cobolLens'].copyFolders = ['Copy', 'Copy_DR', 'Copy_Prod'];
+  }
+
+  // Cartelle delle copy: assolute e relative al file, in ordine di precedenza
+  const absDir = path.join(workDir, 'b5', 'comuni');
+  const reqDir = path.join(workDir, 'b5', 'richiesta');
+  for (const x of [absDir, path.join(reqDir, 'Copy'), path.join(reqDir, 'Batch')]) ensureDir(x);
+  fs.writeFileSync(path.join(absDir, 'CPB5ABS'), '       01 WS-ABS                     PIC X.\n', 'utf8');
+  fs.writeFileSync(path.join(absDir, 'CPB5DUE'), '       01 WS-VECCHIA                 PIC X.\n', 'utf8');
+  fs.writeFileSync(path.join(reqDir, 'Copy', 'CPB5DUE'), '       01 WS-NUOVA                   PIC X.\n', 'utf8');
+  const source = path.join(reqDir, 'Batch', 'PGM-DUE.CBL');
+  const savedFolders = mockConfig['cobolLens'].copyFolders;
+  mockConfig['cobolLens'].copyFolders = ['${fileDirname}/../Copy', absDir];
+  try {
+    check(resolveCopybookPath('CPB5ABS', workDir) === path.join(absDir, 'CPB5ABS'), 'copyFolders: percorso assoluto');
+    check(resolveCopybookPath('CPB5DUE', workDir) === path.join(absDir, 'CPB5DUE'),
+      'copyFolders: senza file di partenza ${fileDirname} viene ignorato');
+    const inSource = typeof withCopySource === 'function' ? withCopySource : (f, fn) => fn();
+    check(inSource(source, () => resolveCopybookPath('CPB5DUE', workDir)) === path.join(reqDir, 'Copy', 'CPB5DUE'),
+      'copyFolders: ${fileDirname}/../Copy ha la precedenza');
+    check(resolveCopybookPath('CPB5DUE', workDir) === path.join(absDir, 'CPB5DUE'), 'copyFolders: il file di partenza non resta impostato');
+    const due = pgm(['       COPY CPB5DUE.', '       COPY CPB5ABS.'],
+      ['           MOVE SPACE TO WS-NUOVA WS-ABS.', '           STOP RUN.'], 'PGM-DUE');
+    d = lint(due, { sourcePath: source });
+    check(of(d, 'undefined-variable').length === 0 && of(d, 'mismatched-copy').length === 0,
+      'linter: la copy accanto al programma vince su quella comune');
+    check(of(lint(due.replace('CPB5ABS', 'CPB5NO'), { sourcePath: source }), 'mismatched-copy').length === 1,
+      'linter: una copy che non esiste da nessuna parte va segnalata');
+    check(parseCobolSymbols(source, due, workDir).some(x => x.name === 'WS-NUOVA'), 'navigazione: simboli dalla copy accanto al programma');
+  } finally {
+    mockConfig['cobolLens'].copyFolders = savedFolders;
+  }
+
+  assert(errors.length === 0, 'blocco 5:\n  - ' + errors.join('\n  - '));
+  console.log('OK - test regressione blocco 5 (DATE YYYYMMDD, EJECT, ==(TAG)==, area A, copyFolders) superati');
+}
+
+// MOVE X (alfanumerico) TO N (numerico): X gia' verificato con NUMERIC non va segnalato.
+function runNumericGuardTests() {
+  const { runLinter } = require('../src/cobol-linter');
+  const lint = (proc) => runLinter([
+    '       IDENTIFICATION DIVISION.', '       PROGRAM-ID. PGM-NUMG.', '       DATA DIVISION.', '       WORKING-STORAGE SECTION.',
+    '       01 WS-REC.', '          05 X                       PIC X(4).', '          05 Y                       PIC X(4).',
+    '          05 T OCCURS 5              PIC X(4).',
+    '       01 N                          PIC 9(4).', '       01 I                          PIC 9(4).', '       01 F                          PIC X.',
+    '       PROCEDURE DIVISION.', '       MAIN.', ...proc.map(r => (r === 'ALTRO.' ? '       ' : '           ') + r), '       FINE.', '           STOP RUN.', ''
+  ].join('\n'), workDir).filter(d => String(d.code) === 'move-alphanumeric-to-numeric');
+  const errors = [];
+  const guarded = (what, proc) => { if (lint(proc).length !== 0) errors.push('non va segnalata: ' + what); };
+  const reported = (what, proc) => { if (lint(proc).length !== 1) errors.push('va segnalata: ' + what); };
+
+  guarded('ramo IF', ['IF X IS NUMERIC', '   MOVE X TO N', 'END-IF.']);
+  guarded('AND su piu\' righe', ["IF F = 'A'", '   AND X NUMERIC', '   AND (Y = SPACES OR F = SPACE)', '   SET I TO 1',
+    "   MOVE 'B' TO F", '   MOVE X TO N', 'END-IF.']);
+  guarded('IF annidato', ['IF X NUMERIC', "   IF F = 'A'", '      MOVE X TO N', '   END-IF', 'END-IF.']);
+  guarded('stesso indice', ['IF T (I) NUMERIC', '   MOVE T(I) TO N', 'END-IF.']);
+  guarded('ELSE di NOT NUMERIC', ['IF X NOT NUMERIC', '   MOVE ZERO TO N', 'ELSE', '   MOVE X TO N.']);
+  guarded('uscita con GO TO', ['IF X NOT NUMERIC OR X = ZERO', '   GO TO FINE.', 'MOVE X TO N.']);
+  guarded('uscita con END-IF', ['IF X IS NOT NUMERIC', "   DISPLAY 'KO'", '   GOBACK', 'END-IF', 'MOVE X TO N.']);
+
+  guarded('uscita con EXIT PERFORM', ['PERFORM 3 TIMES', '   IF X NOT NUMERIC', '      EXIT PERFORM', '   END-IF', '   MOVE X TO N', 'END-PERFORM.']);
+
+  reported('dopo il ciclo da cui si e\' usciti', ['PERFORM 3 TIMES', '   IF X NOT NUMERIC', '      EXIT PERFORM', '   END-IF', 'END-PERFORM', 'MOVE X TO N.']);
+  reported('nessun controllo', ['MOVE X TO N.']);
+  reported('dopo la fine dell\'IF', ['IF X NUMERIC', '   CONTINUE', 'END-IF', 'MOVE X TO N.']);
+  reported('ELSE di NUMERIC', ['IF X NUMERIC', '   CONTINUE', 'ELSE', '   MOVE X TO N', 'END-IF.']);
+  reported('OR', ["IF X NUMERIC OR F = 'A'", '   MOVE X TO N', 'END-IF.']);
+  reported('uscita indebolita da AND', ["IF X NOT NUMERIC AND F = 'A'", '   GO TO FINE.', 'MOVE X TO N.']);
+  reported('altro campo', ['IF Y NUMERIC', '   MOVE X TO N', 'END-IF.']);
+  reported('solo una parte del campo', ['IF X(1:2) NUMERIC', '   MOVE X TO N', 'END-IF.']);
+  reported('altro indice', ['IF T(1) NUMERIC', '   MOVE T(2) TO N', 'END-IF.']);
+  reported('indice cambiato', ['IF T(I) NUMERIC', '   ADD 1 TO I', '   MOVE T(I) TO N', 'END-IF.']);
+  reported('campo cambiato', ['IF X NUMERIC', '   MOVE Y TO X', '   MOVE X TO N', 'END-IF.']);
+  reported('gruppo cambiato', ['IF X NUMERIC', '   MOVE SPACES TO WS-REC', '   MOVE X TO N', 'END-IF.']);
+  reported('PERFORM in mezzo', ['IF X NUMERIC', '   PERFORM FINE', '   MOVE X TO N', 'END-IF.']);
+  reported('uscita solo in un IF esterno', ["IF F = 'A'", '   IF X NOT NUMERIC', '      GO TO FINE', '   END-IF', 'END-IF', 'MOVE X TO N.']);
+  reported('uscita solo in un IF interno', ['IF X NOT NUMERIC', "   IF F = 'A'", '      GO TO FINE', '   END-IF', 'END-IF', 'MOVE X TO N.']);
+  reported('uscita dentro un handler', ['IF X NOT NUMERIC', '   ACCEPT F FROM ENVIRONMENT-VALUE', '      ON EXCEPTION GO TO FINE',
+    '   END-ACCEPT', 'END-IF', 'MOVE X TO N.']);
+  reported('altro WHEN', ['EVALUATE F', "WHEN 'A'", '   IF X NOT NUMERIC', '      GO TO FINE', '   END-IF', 'WHEN OTHER', '   MOVE X TO N', 'END-EVALUATE.']);
+  reported('altro paragrafo', ['IF X NOT NUMERIC', '   GO TO FINE.', 'ALTRO.', 'MOVE X TO N.']);
+
+  const severityOf = (proc) => lint(proc).map(d => d.severity).join();
+  if (severityOf(['MOVE X TO N.']) !== '1') errors.push('una variabile e\' un warning');
+  if (severityOf(['MOVE SPACES TO N.', "MOVE 'AB' TO N."]) !== '0,0') errors.push('SPACES e literal non numerica restano errori');
+  const rules = mockConfig['cobolLens.linter.rules'];
+  rules['move-alphanumeric-to-numeric.variableSeverity'] = 'info';
+  try {
+    if (severityOf(['MOVE X TO N.', 'MOVE SPACES TO N.']) !== '2,0') errors.push('variableSeverity vale solo per le variabili');
+  } finally {
+    delete rules['move-alphanumeric-to-numeric.variableSeverity'];
+  }
+
+  assert(errors.length === 0, 'MOVE con controllo NUMERIC:\n  - ' + errors.join('\n  - '));
+  console.log('OK - test regressione move-alphanumeric-to-numeric (controllo NUMERIC, gravita\' delle variabili) superati');
+}
+
 function loadPackageRuleDefaults() {
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
   const prefix = 'cobolLens.linter.rules.';
@@ -5367,7 +5553,7 @@ function runRealDefaultsTests() {
   const pkgDefaults = loadPackageRuleDefaults();
 
   const linterIds = Object.keys(RULE_DEFAULT_SEVERITIES).sort();
-  const pkgIds = [...new Set(Object.keys(pkgDefaults).map(k => k.replace(/\.(enabled|severity)$/, '')))].sort();
+  const pkgIds = [...new Set(Object.keys(pkgDefaults).map(k => k.replace(/\.(enabled|severity|variableSeverity)$/, '')))].sort();
   assert(JSON.stringify(linterIds) === JSON.stringify(pkgIds),
     'default: regole diverse tra linter e package.json. Solo linter: ' +
     linterIds.filter(id => !pkgIds.includes(id)).join(', ') +
@@ -5476,6 +5662,8 @@ try {
   runBlock4Tests();
   runLineCacheTests();
   runDecimalPeriodTests();
+  runBlock5Tests();
+  runNumericGuardTests();
   runRealDefaultsTests();
 } catch (err) {
   console.error('KO - test regressione falliti');
